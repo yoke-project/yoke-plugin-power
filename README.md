@@ -11,9 +11,9 @@ the power profile through power-profiles-daemon.
 | streams | `power.status`: every change, none lost; `power.devices`: every device, whole, at every change |
 | occurrences | `power.supply.changed` (10 onto external power, 30 onto the battery), `power.battery.low` (50), `power.battery.critical` (70) |
 
-Every payload is JSON and states `schema`; a question takes `{}`. Every occurrence carries its facts as
-JSON in its detail — `line`, and the percentage, the level, the time left — which is what an interface
-client receives.
+Every payload is JSON and states `schema`; a question takes `{}`. Every occurrence carries its sentence
+for a person as its line, and its facts as JSON in its detail — the percentage, the level, the time
+left — which is what an interface client receives.
 
 **What is low and what is critical is the host's**: the occurrences follow UPower's warning level, which
 the host's own settings decide, and are reported when it rises.

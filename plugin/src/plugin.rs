@@ -292,7 +292,7 @@ impl Power {
                 Some(p) => format!("{line}, the battery at {p}%"),
                 None => line.to_string(),
             };
-            let detail = json!({ "schema": SCHEMA, "line": line, "on_battery": supply.on_battery, "percentage": percent });
+            let detail = json!({ "schema": SCHEMA, "on_battery": supply.on_battery, "percentage": percent });
             first = u.report(SUPPLY_CHANGED, severity, &line, detail).await;
         }
         let level = |v: &Value| v["battery"]["warning_level"].as_str().map(str::to_string).unwrap_or_default();
@@ -307,7 +307,7 @@ impl Power {
                 _ => format!("the battery is {word}"),
             };
             let detail = json!({
-                "schema": SCHEMA, "line": line, "level": supply.battery.warning_level,
+                "schema": SCHEMA, "level": supply.battery.warning_level,
                 "percentage": percent, "time_to_empty": left,
             });
             first = first.and(u.report(occurrence, severity, &line, detail).await);
