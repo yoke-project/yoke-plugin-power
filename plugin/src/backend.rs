@@ -82,6 +82,41 @@ pub struct Device {
     /// Watts.
     pub energy_rate: f64,
     pub warning_level: &'static str,
+    /// A battery's: what it holds now against what it held new, in percent; zero where UPower does not know.
+    pub capacity: f64,
+    /// A battery's charge cycles; negative where the battery does not say.
+    pub cycles: i32,
+    /// Watt-hours: now, when full, and when full while new.
+    pub energy: f64,
+    pub energy_full: f64,
+    pub energy_full_design: f64,
+    pub voltage: f64,
+    /// Degrees Celsius; zero where the battery does not say.
+    pub temperature: f64,
+    /// `lithium-ion`, `lithium-polymer`…, `unknown`.
+    pub technology: &'static str,
+    pub rechargeable: bool,
+    /// UPower keeps this device's charge and rate over time.
+    pub has_history: bool,
+    pub charge_limit: ChargeLimit,
+}
+
+/// A battery's charge limit: charging stops at `end` and starts again under `start`, while enabled. UPower
+/// takes the thresholds from the system's configuration; the Plugin turns them on and off.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChargeLimit {
+    pub supported: bool,
+    pub enabled: bool,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// One point of a device's history: when, the value (percent, or watts), and the state then.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Point {
+    pub at_ms: u64,
+    pub value: f64,
+    pub state: &'static str,
 }
 
 /// The supply as a whole: UPower's display device, and whether the host runs on battery.
@@ -90,6 +125,8 @@ pub struct Supply {
     pub on_battery: bool,
     /// The composite battery; `present` is false on a host with none.
     pub battery: Device,
+    /// The host's first own battery, whose health, cycles and charge limit the composite one does not carry.
+    pub physical: Option<Device>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -106,6 +143,15 @@ pub trait PowerBackend: Send + Sync + 'static {
     async fn devices(&self) -> Result<Vec<Device>, PowerError>;
     async fn profiles(&self) -> Result<Profiles, PowerError>;
     async fn set_profile(&self, profile: &str) -> Result<(), PowerError>;
+    /// A device's charge (`charge`, percent) or rate (`rate`, watts) over the last `seconds`, in at most
+    /// `points` points, oldest first.
+    async fn history(&self, _device: &str, _kind: &str, _seconds: u32, _points: u32) -> Result<Vec<Point>, PowerError> {
+        Err(PowerError::NotFound("this host keeps no history of its batteries".into()))
+    }
+    /// Turns a battery's charge limit on or off.
+    async fn set_charge_limit(&self, _device: &str, _enabled: bool) -> Result<(), PowerError> {
+        Err(PowerError::NotFound("this battery has no charge limit".into()))
+    }
     /// Says that something changed, without saying what: the caller reads again.
     fn subscribe(&self) -> broadcast::Receiver<()>;
 }
@@ -132,6 +178,18 @@ pub fn state(n: u32) -> &'static str {
     }
 }
 
+pub fn technology(n: u32) -> &'static str {
+    match n {
+        1 => "lithium-ion",
+        2 => "lithium-polymer",
+        3 => "lithium-iron-phosphate",
+        4 => "lead-acid",
+        5 => "nickel-cadmium",
+        6 => "nickel-metal-hydride",
+        _ => "unknown",
+    }
+}
+
 pub fn warning(n: u32) -> &'static str {
     match n {
         1 => "none",
@@ -153,13 +211,23 @@ pub struct Upower {
 }
 
 impl Upower {
-    /// Finds UPower on the system bus, and starts listening for its changes.
+    /// Finds UPower on the system bus, and starts listening for its changes. A UPower the bus starts on
+    /// demand — its service not enabled, as on many distributions — is started here: it is not there yet
+    /// when nobody has asked for it, and the session's first asker may well be this Plugin.
     pub async fn connect() -> Result<Arc<Upower>, PowerError> {
         let conn = Connection::system().await.map_err(|e| PowerError::Unavailable(format!("the system bus: {e}")))?;
         let dbus = zbus::fdo::DBusProxy::new(&conn).await?;
         let names: Vec<String> = dbus.list_names().await?.into_iter().map(|n| n.to_string()).collect();
         if !names.iter().any(|n| n == UPOWER) {
-            return Err(PowerError::Unavailable("UPower is not on the system bus".into()));
+            let activatable: Vec<String> =
+                dbus.list_activatable_names().await?.into_iter().map(|n| n.to_string()).collect();
+            if !activatable.iter().any(|n| n == UPOWER) {
+                return Err(PowerError::Unavailable("UPower is not on the system bus".into()));
+            }
+            let name = zbus::names::WellKnownName::try_from(UPOWER).map_err(|e| PowerError::Bus(e.to_string()))?;
+            dbus.start_service_by_name(name, 0)
+                .await
+                .map_err(|e| PowerError::Unavailable(format!("UPower could not be started: {e}")))?;
         }
         let (changed, _) = broadcast::channel(16);
         let me = Arc::new(Upower { conn, changed });
@@ -188,7 +256,32 @@ impl Upower {
             time_to_full: get(&m, "TimeToFull").unwrap_or(0),
             energy_rate: get(&m, "EnergyRate").unwrap_or(0.0),
             warning_level: warning(get(&m, "WarningLevel").unwrap_or(0)),
+            capacity: get(&m, "Capacity").unwrap_or(0.0),
+            cycles: get(&m, "ChargeCycles").unwrap_or(-1),
+            energy: get(&m, "Energy").unwrap_or(0.0),
+            energy_full: get(&m, "EnergyFull").unwrap_or(0.0),
+            energy_full_design: get(&m, "EnergyFullDesign").unwrap_or(0.0),
+            voltage: get(&m, "Voltage").unwrap_or(0.0),
+            temperature: get(&m, "Temperature").unwrap_or(0.0),
+            technology: technology(get(&m, "Technology").unwrap_or(0)),
+            rechargeable: get(&m, "IsRechargeable").unwrap_or(false),
+            has_history: get(&m, "HasHistory").unwrap_or(false),
+            charge_limit: ChargeLimit {
+                supported: get(&m, "ChargeThresholdSupported").unwrap_or(false),
+                enabled: get(&m, "ChargeThresholdEnabled").unwrap_or(false),
+                start: get(&m, "ChargeStartThreshold").unwrap_or(0),
+                end: get(&m, "ChargeEndThreshold").unwrap_or(0),
+            },
         })
+    }
+
+    async fn path_of(&self, id: &str) -> Result<OwnedObjectPath, PowerError> {
+        let proxy = zbus::Proxy::new(&self.conn, UPOWER, UPOWER_PATH, UPOWER).await?;
+        let paths: Vec<OwnedObjectPath> = proxy.call("EnumerateDevices", &()).await?;
+        paths
+            .into_iter()
+            .find(|p| p.as_str().rsplit('/').next() == Some(id))
+            .ok_or_else(|| PowerError::NotFound(format!("no device {id}")))
     }
 
     /// power-profiles-daemon, under whichever name this host carries it.
@@ -236,7 +329,19 @@ impl PowerBackend for Upower {
         let display: OwnedObjectPath = proxy.call("GetDisplayDevice", &()).await?;
         let mut battery = self.device(&display).await?;
         battery.id = "display".into();
-        Ok(Supply { on_battery, battery })
+        let mut physical = None;
+        if battery.present {
+            let paths: Vec<OwnedObjectPath> = proxy.call("EnumerateDevices", &()).await?;
+            for p in paths.iter().filter(|p| p.as_str().contains("/battery_")) {
+                if let Ok(d) = self.device(p).await {
+                    if d.power_supply && d.kind == "battery" {
+                        physical = Some(d);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(Supply { on_battery, battery, physical })
     }
 
     async fn devices(&self) -> Result<Vec<Device>, PowerError> {
@@ -275,6 +380,31 @@ impl PowerBackend for Upower {
         let (p, bus) = self.profiles_proxy().await?;
         let iface = zbus::names::InterfaceName::try_from(bus).map_err(|e| PowerError::Bus(e.to_string()))?;
         p.set(iface, "ActiveProfile", zvariant::Value::from(profile)).await?;
+        Ok(())
+    }
+
+    async fn history(&self, device: &str, kind: &str, seconds: u32, points: u32) -> Result<Vec<Point>, PowerError> {
+        let path = self.path_of(device).await?;
+        let d = zbus::Proxy::new(&self.conn, UPOWER, path.as_str(), DEVICE).await?;
+        let has: bool = d.get_property("HasHistory").await.unwrap_or(false);
+        if !has {
+            return Err(PowerError::NotFound(format!("UPower keeps no history of {device}")));
+        }
+        let mut list: Vec<(u32, f64, u32)> = d.call("GetHistory", &(kind, seconds, points)).await?;
+        list.sort_by_key(|p| p.0);
+        // A point of state unknown at zero is UPower's "no reading", never a battery gone flat.
+        list.retain(|p| !(p.2 == 0 && p.1 == 0.0));
+        Ok(list.into_iter().map(|(t, v, st)| Point { at_ms: t as u64 * 1000, value: v, state: state(st) }).collect())
+    }
+
+    async fn set_charge_limit(&self, device: &str, enabled: bool) -> Result<(), PowerError> {
+        let path = self.path_of(device).await?;
+        let d = zbus::Proxy::new(&self.conn, UPOWER, path.as_str(), DEVICE).await?;
+        let supported: bool = d.get_property("ChargeThresholdSupported").await.unwrap_or(false);
+        if !supported {
+            return Err(PowerError::NotFound(format!("{device} has no charge limit this host can set")));
+        }
+        d.call::<_, _, ()>("EnableChargeThreshold", &(enabled)).await?;
         Ok(())
     }
 

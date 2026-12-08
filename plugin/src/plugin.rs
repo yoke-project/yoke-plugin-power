@@ -9,7 +9,11 @@
 //!   headset's — whole, at every change.
 //! - **The warning is UPower's**, so the host's own thresholds decide what is low and what is critical:
 //!   `power.battery.low` and `power.battery.critical` are reported when the level rises to them,
-//!   `power.supply.changed` when the host goes onto or off its battery.
+//!   `power.supply.changed` when the host goes onto or off its battery, `power.battery.full` when the
+//!   battery comes to full, and `power.profile.changed` when the profile changes, from wherever.
+//! - **The battery's health** — its capacity against new, its cycles, its charge limit — comes with the
+//!   status, from the host's own battery; `power.history` asks UPower what the charge or the rate was over
+//!   a span, and `power.charge-limit.set` turns the limit the system configures on and off.
 //! - **Every occurrence carries its facts as JSON in its detail**, which is what an interface client
 //!   receives; the line is for the log.
 
@@ -31,17 +35,21 @@ pub const SCHEMA: u32 = 1;
 pub const STATUS: &str = "power.status";
 pub const DEVICES: &str = "power.devices";
 pub const PROFILES: &str = "power.profiles";
-pub const QUERIES: [&str; 3] = [STATUS, DEVICES, PROFILES];
+pub const HISTORY: &str = "power.history";
+pub const QUERIES: [&str; 4] = [STATUS, DEVICES, PROFILES, HISTORY];
 
 pub const PROFILE_SET: &str = "power.profile.set";
-pub const COMMANDS: [&str; 1] = [PROFILE_SET];
+pub const CHARGE_LIMIT_SET: &str = "power.charge-limit.set";
+pub const COMMANDS: [&str; 2] = [PROFILE_SET, CHARGE_LIMIT_SET];
 
 pub const STREAMS: [&str; 2] = [STATUS, DEVICES];
 
 pub const SUPPLY_CHANGED: &str = "power.supply.changed";
 pub const BATTERY_LOW: &str = "power.battery.low";
 pub const BATTERY_CRITICAL: &str = "power.battery.critical";
-pub const OCCURRENCES: [&str; 3] = [SUPPLY_CHANGED, BATTERY_LOW, BATTERY_CRITICAL];
+pub const BATTERY_FULL: &str = "power.battery.full";
+pub const PROFILE_CHANGED: &str = "power.profile.changed";
+pub const OCCURRENCES: [&str; 5] = [SUPPLY_CHANGED, BATTERY_LOW, BATTERY_CRITICAL, BATTERY_FULL, PROFILE_CHANGED];
 
 /// The longest a command waits before it is failed: a profile is set at once or not at all.
 pub const COMMAND_WAIT: Duration = Duration::from_secs(20);
@@ -123,6 +131,42 @@ pub struct ProfileInput {
     pub profile: String,
 }
 
+fn charge() -> String {
+    "charge".into()
+}
+fn six_hours() -> u32 {
+    6 * 3600
+}
+fn hundred_twenty() -> u32 {
+    120
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryInput {
+    /// A device's id as `power.devices` states it; the host's own battery by default.
+    #[serde(default)]
+    pub device: Option<String>,
+    /// `charge` (percent) or `rate` (watts).
+    #[serde(default = "charge")]
+    pub kind: String,
+    /// The span, back from now: a minute to a week.
+    #[serde(default = "six_hours")]
+    pub seconds: u32,
+    /// At most this many points: 2 to 500.
+    #[serde(default = "hundred_twenty")]
+    pub points: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChargeLimitInput {
+    /// A battery's id; the host's own battery by default.
+    #[serde(default)]
+    pub device: Option<String>,
+    pub enabled: bool,
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
@@ -132,8 +176,17 @@ pub fn device_json(d: &Device) -> Value {
         "id": d.id, "kind": d.kind, "vendor": d.vendor, "model": d.model, "power_supply": d.power_supply,
         "present": d.present, "online": d.online, "percentage": d.percentage, "state": d.state,
         "time_to_empty": d.time_to_empty, "time_to_full": d.time_to_full, "energy_rate": d.energy_rate,
-        "warning_level": d.warning_level,
+        "warning_level": d.warning_level, "capacity": d.capacity, "cycles": (d.cycles >= 0).then_some(d.cycles),
+        "energy": d.energy, "energy_full": d.energy_full, "energy_full_design": d.energy_full_design,
+        "voltage": d.voltage, "temperature": (d.temperature != 0.0).then_some(d.temperature),
+        "technology": d.technology, "rechargeable": d.rechargeable, "has_history": d.has_history,
+        "charge_limit": charge_limit_json(d),
     })
+}
+
+fn charge_limit_json(d: &Device) -> Value {
+    let l = &d.charge_limit;
+    json!({ "supported": l.supported, "enabled": l.enabled, "start": l.start, "end": l.end })
 }
 
 fn profiles_json(p: &Profiles) -> Value {
@@ -144,6 +197,7 @@ fn profiles_json(p: &Profiles) -> Value {
 /// the rate, in watts, are kept to a tenth, so that UPower's last decimal does not count as a change.
 fn body(s: &Supply, profile: Option<&Profiles>) -> Value {
     let b = &s.battery;
+    let p = s.physical.as_ref();
     json!({
         "on_battery": s.on_battery,
         "battery": b.present.then(|| json!({
@@ -153,6 +207,12 @@ fn body(s: &Supply, profile: Option<&Profiles>) -> Value {
             "time_to_full": b.time_to_full,
             "energy_rate": (b.energy_rate * 10.0).round() / 10.0,
             "warning_level": b.warning_level,
+            // The host's own battery: which, its health, and its charge limit.
+            "device": p.map(|p| p.id.clone()),
+            "capacity": p.map(|p| (p.capacity * 10.0).round() / 10.0),
+            "cycles": p.and_then(|p| (p.cycles >= 0).then_some(p.cycles)),
+            "has_history": p.is_some_and(|p| p.has_history),
+            "charge_limit": p.map(charge_limit_json),
         })),
         "profile": profile.map(|p| p.active.clone()),
     })
@@ -312,6 +372,16 @@ impl Power {
             });
             first = first.and(u.report(occurrence, severity, &line, detail).await);
         }
+        if now["battery"]["state"] == "fully-charged" && before["battery"]["state"] != "fully-charged" && !supply.on_battery {
+            let detail = json!({ "schema": SCHEMA, "percentage": percent });
+            first = first.and(u.report(BATTERY_FULL, 10, "the battery is full", detail).await);
+        }
+        if let (Some(was), Some(is)) = (before["profile"].as_str(), now["profile"].as_str()) {
+            if was != is {
+                let detail = json!({ "schema": SCHEMA, "profile": is, "was": was });
+                first = first.and(u.report(PROFILE_CHANGED, 10, &format!("the profile is {is}"), detail).await);
+            }
+        }
         first
     }
 
@@ -353,7 +423,30 @@ impl Power {
         }
     }
 
+    /// The host's own battery, where a question or a command names none.
+    async fn own_battery(&self, named: Option<String>) -> Result<String, Error> {
+        if let Some(d) = named {
+            return Ok(d);
+        }
+        let supply = self.upower()?.supply().await?;
+        supply.physical.map(|p| p.id).ok_or_else(|| Error::Power(PowerError::NotFound("this host has no battery of its own".into())))
+    }
+
     pub async fn answer(&self, query: &str, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        if query == HISTORY {
+            let i: HistoryInput = input(query, payload)?;
+            if i.kind != "charge" && i.kind != "rate" {
+                return Err(Error::Invalid("kind is charge or rate".into()));
+            }
+            if !(60..=7 * 24 * 3600).contains(&i.seconds) || !(2..=500).contains(&i.points) {
+                return Err(Error::Invalid("seconds is from 60 to 604800, points from 2 to 500".into()));
+            }
+            let device = self.own_battery(i.device).await?;
+            let points = self.upower()?.history(&device, &i.kind, i.seconds, i.points).await?;
+            let points: Vec<Value> = points.iter().map(|p| json!({ "at": p.at_ms, "value": p.value, "state": p.state })).collect();
+            let v = json!({ "schema": SCHEMA, "device": device, "kind": i.kind, "seconds": i.seconds, "points": points });
+            return Ok(v.to_string().into_bytes());
+        }
         let _: NoInput = input(query, payload)?;
         let v = match query {
             STATUS => {
@@ -382,6 +475,12 @@ impl Power {
                 self.upower()?.set_profile(&i.profile).await?;
                 Ok(format!("the profile is {}", i.profile))
             }
+            CHARGE_LIMIT_SET => {
+                let i: ChargeLimitInput = input(command, payload)?;
+                let device = self.own_battery(i.device).await?;
+                self.upower()?.set_charge_limit(&device, i.enabled).await?;
+                Ok(format!("the charge limit of {device} is {}", if i.enabled { "on" } else { "off" }))
+            }
             other => Err(Error::Invalid(format!("{other} is not a command of {PLUGIN}"))),
         }
     }
@@ -397,7 +496,7 @@ pub async fn handle(u: &impl Acts, event: &Event, p: &Power) -> Result<(), yoke_
             match tokio::time::timeout(COMMAND_WAIT, p.act(&c.r#type, &c.payload)).await {
                 Ok(Ok(line)) => u.ack(c, Outcome::Done, &line).await,
                 Ok(Err(e)) => u.ack(c, Outcome::Failed, &format!("{}: {}", code(&e), message(&e))).await,
-                Err(_) => u.ack(c, Outcome::Failed, "backend: the profile daemon did not answer").await,
+                Err(_) => u.ack(c, Outcome::Failed, "backend: UPower or the profile daemon did not answer").await,
             }
         }
         _ => Ok(()),

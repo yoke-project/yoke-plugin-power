@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use power::backend::{Device, PowerBackend, PowerError, Profiles, Supply};
+use power::backend::{ChargeLimit, Device, Point, PowerBackend, PowerError, Profiles, Supply};
 use power::plugin::*;
 use serde_json::Value;
 use tokio::sync::broadcast;
@@ -25,26 +25,43 @@ fn battery(percentage: f64, state: &'static str, warning_level: &'static str) ->
     }
 }
 
+/// The host's own battery, as UPower names it: its health and a charge limit it supports.
+fn own() -> Device {
+    Device {
+        id: "battery_BAT0".into(),
+        kind: "battery",
+        power_supply: true,
+        present: true,
+        capacity: 73.42,
+        cycles: 317,
+        has_history: true,
+        charge_limit: ChargeLimit { supported: true, enabled: false, start: 75, end: 80 },
+        ..Default::default()
+    }
+}
+
 /// A laptop: a battery, a supply, a mouse's battery, and a profile daemon with three profiles.
 struct Fake {
     supply: Mutex<Supply>,
     profile: Mutex<String>,
     has_profiles: bool,
     changed: broadcast::Sender<()>,
+    limit: Mutex<Vec<bool>>,
 }
 
 impl Fake {
     fn new() -> Arc<Fake> {
         Arc::new(Fake {
-            supply: Mutex::new(Supply { on_battery: false, battery: battery(80.04, "charging", "none") }),
+            supply: Mutex::new(Supply { on_battery: false, battery: battery(80.04, "charging", "none"), physical: Some(own()) }),
             profile: Mutex::new("balanced".into()),
             has_profiles: true,
             changed: broadcast::channel(4).0,
+            limit: Mutex::default(),
         })
     }
     fn set(&self, on_battery: bool, percentage: f64, warning: &'static str) {
         let state = if on_battery { "discharging" } else { "charging" };
-        *self.supply.lock().unwrap() = Supply { on_battery, battery: battery(percentage, state, warning) };
+        *self.supply.lock().unwrap() = Supply { on_battery, battery: battery(percentage, state, warning), physical: Some(own()) };
     }
 }
 
@@ -75,6 +92,20 @@ impl PowerBackend for Fake {
             return Err(PowerError::NotFound(format!("no profile {profile}")));
         }
         *self.profile.lock().unwrap() = profile.into();
+        Ok(())
+    }
+    async fn history(&self, device: &str, kind: &str, seconds: u32, points: u32) -> Result<Vec<Point>, PowerError> {
+        if device != "battery_BAT0" {
+            return Err(PowerError::NotFound(format!("no device {device}")));
+        }
+        let n = points.min(3) as u64;
+        Ok((0..n).map(|i| Point { at_ms: 1000 * (i + 1) * seconds as u64 / n, value: if kind == "rate" { 10.0 } else { 50.0 + i as f64 }, state: "charging" }).collect())
+    }
+    async fn set_charge_limit(&self, device: &str, enabled: bool) -> Result<(), PowerError> {
+        if device != "battery_BAT0" {
+            return Err(PowerError::NotFound(format!("{device} has no charge limit this host can set")));
+        }
+        self.limit.lock().unwrap().push(enabled);
         Ok(())
     }
     fn subscribe(&self) -> broadcast::Receiver<()> {
@@ -160,7 +191,7 @@ async fn the_status_is_counted_once_per_change_and_a_tenth_of_a_percent_is_none(
     assert_eq!(s["profile"], "balanced");
 
     fake.set(false, 80.01, "none");
-    *fake.supply.lock().unwrap() = Supply { on_battery: false, battery: battery(80.01, "charging", "none") };
+    *fake.supply.lock().unwrap() = Supply { on_battery: false, battery: battery(80.01, "charging", "none"), physical: Some(own()) };
     p.refresh(&core).await.unwrap();
     handle(&core, &question(STATUS, ""), &p).await.unwrap();
     assert_eq!(json_of(&core.take()[0], 1)["sequence"], 1, "UPower's last decimal is no change");
@@ -176,13 +207,13 @@ async fn the_status_carries_the_batterys_rate_to_a_tenth_of_a_watt() {
 
     let mut b = battery(80.0, "discharging", "none");
     b.energy_rate = 12.31;
-    *fake.supply.lock().unwrap() = Supply { on_battery: true, battery: b.clone() };
+    *fake.supply.lock().unwrap() = Supply { on_battery: true, battery: b.clone(), physical: Some(own()) };
     p.refresh(&core).await.unwrap();
     core.take();
     handle(&core, &question(STATUS, ""), &p).await.unwrap();
     let at = json_of(&core.take()[0], 1)["sequence"].clone();
     b.energy_rate = 12.34;
-    *fake.supply.lock().unwrap() = Supply { on_battery: true, battery: b };
+    *fake.supply.lock().unwrap() = Supply { on_battery: true, battery: b, physical: Some(own()) };
     p.refresh(&core).await.unwrap();
     core.take();
     handle(&core, &question(STATUS, ""), &p).await.unwrap();
@@ -274,4 +305,64 @@ async fn a_host_without_a_profile_daemon_has_a_status_with_no_profile() {
     let said = core.take();
     assert_eq!(json_of(&said[0], 1)["profile"], Value::Null);
     assert_eq!(said[1], "fail not_found: this host has no power profile daemon");
+}
+
+#[tokio::test]
+async fn the_status_carries_the_own_batterys_health_and_charge_limit() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let p = Power::new(Ok(fake.clone()));
+    p.refresh(&core).await.unwrap();
+    handle(&core, &question(STATUS, ""), &p).await.unwrap();
+    let b = json_of(&core.take()[0], 1)["battery"].clone();
+    assert_eq!(b["device"], "battery_BAT0");
+    assert_eq!(b["capacity"], 73.4);
+    assert_eq!(b["cycles"], 317);
+    assert_eq!(b["has_history"], true);
+    assert_eq!(b["charge_limit"]["end"], 80);
+}
+
+#[tokio::test]
+async fn the_history_is_asked_of_the_own_battery_within_bounds() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let p = Power::new(Ok(fake.clone()));
+    handle(&core, &question(HISTORY, r#"{"seconds":3600,"points":3}"#), &p).await.unwrap();
+    handle(&core, &question(HISTORY, r#"{"kind":"rate","device":"battery_BAT0"}"#), &p).await.unwrap();
+    handle(&core, &question(HISTORY, r#"{"kind":"voltage"}"#), &p).await.unwrap();
+    handle(&core, &question(HISTORY, r#"{"seconds":10}"#), &p).await.unwrap();
+    handle(&core, &question(HISTORY, r#"{"device":"mouse_1"}"#), &p).await.unwrap();
+    let said = core.take();
+    let h = json_of(&said[0], 1);
+    assert_eq!(h["device"], "battery_BAT0");
+    assert_eq!(h["kind"], "charge");
+    assert_eq!(h["points"].as_array().unwrap().len(), 3);
+    assert_eq!(h["points"][0], serde_json::json!({ "at": 1200000, "value": 50.0, "state": "charging" }));
+    assert_eq!(json_of(&said[1], 1)["points"][0]["value"], 10.0);
+    assert_eq!(said[2], "fail invalid: kind is charge or rate");
+    assert_eq!(said[3], "fail invalid: seconds is from 60 to 604800, points from 2 to 500");
+    assert_eq!(said[4], "fail not_found: no device mouse_1");
+}
+
+#[tokio::test]
+async fn the_charge_limit_is_turned_on_and_off_on_the_own_battery() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let p = Power::new(Ok(fake.clone()));
+    handle(&core, &command(CHARGE_LIMIT_SET, r#"{"enabled":true}"#), &p).await.unwrap();
+    handle(&core, &command(CHARGE_LIMIT_SET, r#"{"enabled":false,"device":"battery_BAT1"}"#), &p).await.unwrap();
+    let said = core.take();
+    assert_eq!(said[0], "ack Done: the charge limit of battery_BAT0 is on");
+    assert_eq!(said[1], "ack Failed: not_found: battery_BAT1 has no charge limit this host can set");
+    assert_eq!(*fake.limit.lock().unwrap(), [true]);
+}
+
+#[tokio::test]
+async fn coming_to_full_and_a_profile_changed_elsewhere_are_reported() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let p = Power::new(Ok(fake.clone()));
+    p.refresh(&core).await.unwrap();
+    *fake.supply.lock().unwrap() = Supply { on_battery: false, battery: battery(100.0, "fully-charged", "none"), physical: Some(own()) };
+    p.refresh(&core).await.unwrap();
+    assert_eq!(core.take(), [format!("report {BATTERY_FULL} 10: the battery is full")]);
+    *fake.profile.lock().unwrap() = "power-saver".into();
+    p.refresh(&core).await.unwrap();
+    assert_eq!(core.take(), [format!("report {PROFILE_CHANGED} 10: the profile is power-saver")]);
 }
